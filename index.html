@@ -381,6 +381,29 @@ function ensureIds(arr,scope){
   return arr;
 }
 function live(arr){return ensureArr(arr).filter(x=>x&&!x._deleted);}
+/* 职业问答的答案：旧版是纯字符串数组，删除只能 splice 掉，云端合并时会被「并集」原样加回来（删了又出现）。
+   升级为带 id 的对象数组，删除改为打墓碑；旧字符串答案用「问题 id + 答案文本 + 同文本序号」派生确定性 id，
+   两台设备各自升级同一份旧数据会得到相同 id，合并时才不会把老答案复制成两份。 */
+function normalizeAnswers(q){
+  const seen={};
+  q.answers=ensureArr(q.answers).map(a=>{
+    const isObj=!!a&&typeof a==='object';
+    const text=isObj?String(a.text==null?'':a.text):String(a==null?'':a);
+    let id=(isObj&&a.id)?String(a.id):'';
+    if(id){
+      seen[id]=Math.max(seen[id]||0,1);
+    }else{
+      const base='a_'+legacyHash(String(q.id||'')+'|'+text);
+      seen[base]=(seen[base]||0)+1;
+      id=seen[base]>1?base+'_'+seen[base]:base;
+    }
+    const o=isObj?Object.assign({},a):{};
+    o.id=id;o.text=text;
+    if(o._updatedAt==null)o._updatedAt=q._updatedAt||0;
+    return o;
+  });
+  return q;
+}
 function parseDay(s){const p=String(s||todayStr()).split('-');return new Date(+p[0],(+p[1]||1)-1,+p[2]||1);}
 function shiftMonthStr(mk,n){const p=String(mk).split('-');const d=new Date(+p[0],(+p[1]-1)+n,1);return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0');}
 function dayInPeriod(date,tab,base){
@@ -458,7 +481,7 @@ function normalizeState(d){
   s.dailyPlan=dp;
   s.workLog=ensureIds(ensureArr(d.workLog),'worklog').map(x=>Object.assign({},x,{date:x.date||todayStr(),content:x.content==null?'':x.content}));
   const ca=Object.assign({},def.career,d.career||{});
-  ca.questions=ensureIds(ensureArr(ca.questions),'qa').map(q=>Object.assign({},q,{answers:ensureArr(q.answers)}));
+  ca.questions=ensureIds(ensureArr(ca.questions),'qa').map(q=>normalizeAnswers(Object.assign({},q)));
   s.career=ca;
   const inv=Object.assign({},def.invest,d.invest||{});
   inv.positions=ensureIds(ensureArr(inv.positions),'pos').map(p=>Object.assign({},p,{
@@ -503,6 +526,14 @@ function purgeDeleted(obj,maxAgeDays){
   ['daily','weekly','monthly'].forEach(k=>swap(()=>obj.dailyPlan&&obj.dailyPlan[k],b=>{if(obj.dailyPlan)obj.dailyPlan[k]=b;}));
   swap(()=>obj.workLog,b=>{obj.workLog=b;});
   swap(()=>obj.career&&obj.career.questions,b=>{if(obj.career)obj.career.questions=b;});
+  if(obj.career){
+    ensureArr(obj.career.questions).forEach(q=>{
+      if(!q||!Array.isArray(q.answers))return;
+      const kept=q.answers.filter(a=>!stale(a));
+      removed+=q.answers.length-kept.length;
+      q.answers=kept;
+    });
+  }
   swap(()=>obj.invest&&obj.invest.positions,b=>{if(obj.invest)obj.invest.positions=b;});
   if(obj.timeline){
     swap(()=>obj.timeline.blocks,b=>{obj.timeline.blocks=b;});
@@ -1122,12 +1153,12 @@ function renderCareer(){
     +'<div class="muted mt-6">一个问题可以随时补充多个答案 / 想法，灵感来了就记下来。</div>')];
   if(!qs.length)h.push('<div class="card"><div class="empty">还没有记录，先记下第一个问题或经验吧～</div></div>');
   qs.forEach(q=>{
-    const answers=q.answers||[];
+    const answers=live(q.answers);
     const body='<div class="qa-q" onclick="toggleQA(\''+q.id+'\')"><span class="qico">Q</span><span>'+esc(q.text)+'</span>'
       +'<span class="ans-count">'+answers.length+' 条回答 · '+esc(q.date)+'</span></div>'
       +'<div class="qa-a-area">'
-      +answers.map((a,i)=>'<div class="qa-ans"><span class="num">A'+(i+1)+'</span><span style="flex:1;white-space:pre-wrap">'+esc(a)+'</span>'
-        +'<button class="btn btn-danger btn-sm" onclick="delAnswer(\''+q.id+'\','+i+')">删</button></div>').join('')
+      +answers.map((a,i)=>'<div class="qa-ans"><span class="num">A'+(i+1)+'</span><span style="flex:1;white-space:pre-wrap">'+esc(a.text)+'</span>'
+        +'<button class="btn btn-danger btn-sm" onclick="delAnswer(\''+q.id+'\',\''+a.id+'\')">删</button></div>').join('')
       +'<div class="flex mt-10"><input class="input" placeholder="补充一个答案 / 想法…" onkeydown="if(event.key===\'Enter\')addAnswer(\''+q.id+'\',this.value),this.value=\'\'">'
       +'<button class="btn btn-blue btn-sm" onclick="addAnswerFromInput(this)">＋ 添加答案</button></div>'
       +'<div class="mt-10 flex-between"><span class="muted">点击上方问题栏可展开 / 收起</span>'
@@ -1147,7 +1178,8 @@ function addQuestion(){
 function addAnswer(qid,val){
   const v=(val||'').trim();if(!v)return;
   const q=state.career.questions.find(x=>x.id===qid);if(!q)return;
-  q.answers=ensureArr(q.answers);q.answers.push(v);q._updatedAt=Date.now();
+  const now=Date.now();
+  q.answers=ensureArr(q.answers);q.answers.push({id:uid(),text:v,_updatedAt:now});q._updatedAt=now;
   save();renderCareer();
   const el=$('#qa_'+qid);if(el)el.classList.add('open');
 }
@@ -1155,8 +1187,15 @@ function addAnswerFromInput(btn){
   const inp=btn.previousElementSibling;
   const area=btn.closest('.qa-a-area');if(!area)return;
   addAnswer(area.parentElement.id.replace('qa_',''),inp.value);
+  inp.value='';
 }
-function delAnswer(qid,idx){const q=state.career.questions.find(x=>x.id===qid);if(q){q.answers=ensureArr(q.answers);q.answers.splice(idx,1);q._updatedAt=Date.now();save();renderCareer();}}
+function delAnswer(qid,aid){
+  const q=state.career.questions.find(x=>x.id===qid);if(!q)return;
+  const a=ensureArr(q.answers).find(x=>x&&x.id===aid);if(!a)return;
+  const now=Date.now();
+  a._deleted=true;a._updatedAt=a._deletedAt=now;
+  save();renderCareer();
+}
 function delQuestion(qid){const q=state.career.questions.find(x=>x.id===qid);if(q){q._deleted=true;q._updatedAt=q._deletedAt=Date.now();}save();renderCareer();}
 
 /* ================= 3.1 投资复盘 ================= */
@@ -1383,18 +1422,44 @@ function mergeData(cur,incoming){
     out.dailyPlan[t]=mergeArr(out.dailyPlan[t]||[],incoming.dailyPlan[t]||[]);
   });
   out.workLog=mergeArr(out.workLog||[],incoming.workLog||[]);
-  // 职业问答：同 ID 的 answers 取并集，避免两端各自补充的答案互相覆盖
-  const qDel=new Set();
-  ensureArr(out.career.questions).concat(ensureArr(incoming.career.questions)).forEach(q=>{if(q&&q._deleted&&q.id!=null)qDel.add(q.id);});
+  // 职业问答：问题 / 答案都按 id 合并，并保留删除墓碑；任一端删掉就保持删除，不再被并集「复活」
+  const mergeAns=(a,b)=>{
+    const map=new Map();
+    const add=x=>{
+      if(!x||x.id==null)return;
+      const cur=map.get(x.id);
+      if(!cur){map.set(x.id,JSON.parse(JSON.stringify(x)));return;}
+      const ua=cur._updatedAt||0,ub=x._updatedAt||0;
+      if(cur._deleted||x._deleted){
+        cur._deleted=true;
+        cur._deletedAt=Math.max(cur._deletedAt||0,x._deletedAt||0)||Math.max(ua,ub);
+        cur._updatedAt=Math.max(ua,ub);
+      }else if(ub>ua){
+        cur.text=x.text;cur._updatedAt=ub;
+      }
+      map.set(x.id,cur);
+    };
+    ensureArr(a).forEach(add);ensureArr(b).forEach(add);
+    return [...map.values()];
+  };
   const qMap=new Map();
-  ensureArr(out.career.questions).forEach(q=>{if(q&&!q._deleted&&!qDel.has(q.id))qMap.set(q.id,JSON.parse(JSON.stringify(q)));});
-  ensureArr(incoming.career.questions).forEach(q=>{
-    if(!q||q._deleted||qDel.has(q.id))return;
-    const ex=qMap.get(q.id);
-    if(!ex){qMap.set(q.id,JSON.parse(JSON.stringify(q)));return;}
-    ex.answers=[...new Set([...ensureArr(ex.answers),...ensureArr(q.answers)])];
-    if((q._updatedAt||0)>(ex._updatedAt||0)){ex.text=q.text;ex.date=q.date;ex._updatedAt=q._updatedAt;}
-  });
+  const putQ=q=>{
+    if(!q||q.id==null)return;
+    const cur=qMap.get(q.id);
+    if(!cur){qMap.set(q.id,JSON.parse(JSON.stringify(q)));return;}
+    const ua=cur._updatedAt||0,ub=q._updatedAt||0;
+    cur.answers=mergeAns(cur.answers,q.answers);
+    if(cur._deleted||q._deleted){
+      cur._deleted=true;
+      cur._deletedAt=Math.max(cur._deletedAt||0,q._deletedAt||0)||Math.max(ua,ub);
+      cur._updatedAt=Math.max(ua,ub);
+    }else if(ub>ua){
+      cur.text=q.text;cur.date=q.date;cur._updatedAt=ub;
+    }
+    qMap.set(q.id,cur);
+  };
+  ensureArr(out.career.questions).forEach(putQ);
+  ensureArr(incoming.career.questions).forEach(putQ);
   out.career.questions=[...qMap.values()];
   // 投资：标量按字段级时间戳取新，持仓按 ID 并集（原实现整块覆盖，改动互相丢失/删除复活）
   const incInv=incoming.invest||{},outInv=out.invest||{};
